@@ -177,6 +177,9 @@ function WpaClient.__index:scanThenGetResults()
     local started_scans = 0
     local finished_scans = 0
     local expected_scans = 1
+    -- For scan requests that never actually led to a scan, see the INACTIVE check below.
+    local inactive_polls = 0
+    local scan_retries = 0
     local iter = 0
     while not done and iter < 80 do
         iter = iter + 1
@@ -229,6 +232,10 @@ function WpaClient.__index:scanThenGetResults()
                 found_result = false
                 started_scans = started_scans + 1
 
+            -- The driver rejected the scan, so there won't be any results for it: don't count it as started.
+            elseif string.sub(ev.msg, 1, 22) == "CTRL-EVENT-SCAN-FAILED" then
+                started_scans = finished_scans
+
             -- NOTE: If we hit a network preferred by the system, we may get connected directly,
             --       but we'll handle that later in WpaSupplicant:getNetworkList...
             -- Do break on successful connection, though ;).
@@ -241,11 +248,23 @@ function WpaClient.__index:scanThenGetResults()
         end
 
         -- If no preferred networks are configured then wpa_supplicant may
-        -- become inactive. Return immediately if this has happened.
+        -- become inactive. Return immediately if this has happened *after* a scan.
+        -- NOTE: INACTIVE is also the state wpa_supplicant is in *before* our scan has started,
+        --       and the one it goes back to if the driver rejected it (e.g., right after bringing the interface up).
+        --       It won't necessarily retry on its own, so ask again every second or so, for a few seconds at most.
+        --       c.f., https://github.com/koreader/koreader/issues/16379
         if not (done or incoming) then
-            local status, err = self:getStatus()
+            local status = self:getStatus()
             if status ~= nil and status.wpa_state == "INACTIVE" then
-                done = true
+                if finished_scans > 0 or scan_retries >= 5 then
+                    done = true
+                else
+                    inactive_polls = inactive_polls + 1
+                    if inactive_polls % 4 == 0 then
+                        scan_retries = scan_retries + 1
+                        self:doScan()
+                    end
+                end
             end
         end
     end
